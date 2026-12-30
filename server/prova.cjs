@@ -3,7 +3,7 @@
  * Controlla che un server faccia tutto quello che serve a Immortal.
  *   node prova.cjs http://localhost:3000
  * Crea un giocatore di prova (nome a caso), lo fa entrare, salva, rientra, e dice cosa va e cosa no.
- * Serve Node 18 o piu' nuovo.
+ * Serve Node 18 o piu' nuovo (22 per provare anche il mondo in comune).
  */
 const base = (process.argv[2] || 'http://localhost:3000').replace(/\/+$/, '')
 let passate = 0, fallite = 0
@@ -12,9 +12,41 @@ const chiama = async (metodo, via, corpo, gettone) => {
   const r = await fetch(base + via, { method: metodo, headers: { ...(corpo ? { 'Content-Type': 'application/json' } : {}), ...(gettone ? { Authorization: 'Bearer ' + gettone } : {}) }, body: corpo ? JSON.stringify(corpo) : undefined })
   let o = null; const t = await r.text(); try { o = JSON.parse(t) } catch { /* non e' JSON */ } return { stato: r.status, o, t, r }
 }
+/** Il mondo in comune: due giocatori nello stesso posto si vedono, si passano dove stanno e che cosa fanno. */
+async function mondo(nome, parola) {
+  if (typeof WebSocket === 'undefined') { console.log('  --  il mondo in comune non si può provare con questo Node: serve la versione 22 o più nuova'); return }
+  const info = await chiama('GET', '/api/immortal'); dico(info.o?.mondo >= 1, 'il server ha il mondo in comune (i giocatori si vedono in diretta)', 'è il file di prima: metti immortal.cjs nuovo'); if (!(info.o?.mondo >= 1)) return
+  const entra = async n => (await chiama('POST', '/api/entra', { nome: n, parola })).o?.gettone
+  const filo = g => new Promise((ok, no) => {
+    const w = new WebSocket(base.replace(/^http/, 'ws') + '/api/mondo'), visti = []; w.visti = visti
+    w.aspetta = (t, quanto = 3000) => new Promise((si, mai) => { const da = Date.now(), giro = () => { const i = visti.findIndex(m => m.t === t); if (i >= 0) return si(visti.splice(i, 1)[0]); if (Date.now() - da > quanto) return mai(new Error('non è mai arrivato «' + t + '»')); setTimeout(giro, 10) }; giro() })
+    w.onmessage = e => { try { visti.push(JSON.parse(e.data)) } catch { /* non per noi */ } }; w.onopen = () => { w.send(JSON.stringify({ t: 'ciao', g })); ok(w) }; w.onerror = () => no(new Error('il filo /api/mondo non si apre'))
+  })
+  const fili = []
+  try {
+    const uno = nome + 'a', due = nome + 'b', A = await entra(uno), B = await entra(due), stanza = 'mondo|libera|0|0'
+    const a = await filo(A); fili.push(a); const ca = await a.aspetta('ciao'); dico(ca.id > 0 && Number.isInteger(ca.seme) && ca.nome === uno, 'un giocatore apre il filo e il server lo riconosce', JSON.stringify(ca))
+    a.send(JSON.stringify({ t: 'stanza', k: stanza, io: { livello: 5 } })); const sa = await a.aspetta('stanza'); dico(sa.capo === ca.id && sa.chi.length === 0, 'entra in un posto vuoto', JSON.stringify(sa))
+    a.send(JSON.stringify({ t: 'p', p: [100, 200, 3, 4, 0, 100] }))
+    const b = await filo(B); fili.push(b); const cb = await b.aspetta('ciao'); b.send(JSON.stringify({ t: 'stanza', k: stanza, io: { livello: 9 } })); const sb = await b.aspetta('stanza')
+    dico(sb.capo === ca.id && sb.chi.length === 1 && sb.chi[0].id === ca.id && sb.chi[0].io?.livello === 5 && sb.chi[0].p?.[0] === 100, 'il secondo trova il primo: sa chi è e dov’è', JSON.stringify(sb).slice(0, 200))
+    const ar = await a.aspetta('arriva'); dico(ar.id === cb.id && ar.nome === due && ar.io?.livello === 9, 'il primo viene avvisato che è arrivato un amico', JSON.stringify(ar))
+    b.send(JSON.stringify({ t: 'p', p: [5, 6, 1, 2, 0, 50] })); const pa = await a.aspetta('p'); dico(pa.id === cb.id && pa.p[0] === 5 && pa.p[5] === 50 && !b.visti.some(m => m.t === 'p'), 'i movimenti passano dall’uno all’altro (e non tornano indietro)', JSON.stringify(pa))
+    a.send(JSON.stringify({ t: 'e', e: { c: 'colpo', lungo: 'x'.repeat(30000) } })); const eb = await b.aspetta('e'); dico(eb.id === ca.id && eb.e.c === 'colpo' && eb.e.lungo.length === 30000, 'quello che succede nel gioco arriva agli altri, anche se è lungo', JSON.stringify(eb).slice(0, 120))
+    b.send(JSON.stringify({ t: 'e', a: ca.id, e: { c: 'solo-a-te' } })); dico((await a.aspetta('e')).e.c === 'solo-a-te', 'oppure a un giocatore solo')
+    b.send(JSON.stringify({ t: 'io', io: { livello: 10 } })); const ia = await a.aspetta('io'); dico(ia.id === cb.id && ia.io.livello === 10, 'chi cambia arma o livello lo fa sapere')
+    b.send(JSON.stringify({ t: 'chi' })); const chi = await b.aspetta('chi'); dico(chi.chi.some(c => c.nome === uno && c.k === stanza && c.p?.[1] === 200), 'la lista degli amici dice chi c’è e dove', JSON.stringify(chi).slice(0, 200))
+    a.send(JSON.stringify({ t: 'dico', testo: '  ciao a tutti  ' })); const db = await b.aspetta('dico'); dico(db.testo === 'ciao a tutti' && db.nome === uno, 'due parole scritte arrivano a tutti', JSON.stringify(db))
+    a.send(JSON.stringify({ t: 'stanza', k: 'miniera|libera|7|1' })); await a.aspetta('stanza'); const via = await b.aspetta('via'), capo = await b.aspetta('capo'); dico(via.id === ca.id && capo.id === cb.id, 'quando uno se ne va gli altri lo sanno, e i mostri passano a chi resta', JSON.stringify([via, capo]))
+    a.send(JSON.stringify({ t: 'p', p: [1, 1, 0, 0, 0, 1] })); await new Promise(f => setTimeout(f, 150)); dico(!b.visti.some(m => m.t === 'p'), 'chi è in un altro posto non si vede')
+    const chiuso = new Promise(f => { a.onclose = e => f(e.code) }); await entra(uno); const no = await a.aspetta('no'); dico(no.perche === 'altrove' && await chiuso === 4002, 'entrando da un altro telefono il filo di prima si chiude', JSON.stringify(no))
+    const x = await filo('f'.repeat(48)); fili.push(x); dico((await x.aspetta('no')).perche === 'gettone', 'senza essere entrati nel server non si entra nel mondo')
+  } catch (e) { dico(false, 'il mondo in comune funziona fino in fondo', e.message) }
+  for (const f of fili) try { f.close() } catch { /* gia' chiuso */ }
+}
 ;(async () => {
   const nome = 'Prova' + Math.floor(Math.random() * 1e6), parola = 'segreta-' + Math.floor(Math.random() * 1e6), partita = v => JSON.stringify({ versione: 1, livello: v, aspetto: { nome }, prova: 'x'.repeat(2000) })
-  let r = await chiama('GET', '/api/immortal'); dico(r.stato === 200 && r.o?.immortal === 1 && typeof r.o.nome === 'string', 'GET /api/immortal dice che è un server di Immortal', r.t.slice(0, 120))
+  let r = await chiama('GET', '/api/immortal'); dico(r.stato === 200 && r.o?.immortal >= 1 && typeof r.o.nome === 'string', 'GET /api/immortal dice che è un server di Immortal', r.t.slice(0, 120))
   r = await chiama('GET', '/'); dico(r.stato === 200 && /text\/html/.test(r.r.headers.get('content-type') || '') && r.t.length > 10000, 'GET / consegna il gioco', `risposta ${r.stato}, ${r.t.length} caratteri`)
   r = await chiama('GET', '/versione.txt'); dico(r.stato === 200 && /^[\w.-]{1,40}$/.test(r.t.trim()), 'GET /versione.txt dice la versione del gioco', r.t.slice(0, 60))
   r = await chiama('POST', '/api/entra', { nome: 'x', parola }); dico(r.stato === 400 && r.o?.errore === 'nome', 'un nome troppo corto è rifiutato', r.t.slice(0, 120))
@@ -41,6 +73,7 @@ const chiama = async (metodo, via, corpo, gettone) => {
   const c = (await chiama('POST', '/api/entra', { nome, parola })).o?.gettone
   r = await chiama('PUT', '/api/partita', { partita: JSON.stringify({ livello: 1, aspetto: {}, peso: 'x'.repeat(3 * 1024 * 1024) }), salvata: 6000 }, c).catch(e => ({ stato: 413, t: String(e) })); dico(r.stato === 413 || r.stato === 400, 'una partita enorme è rifiutata', `risposta ${r.stato}`)
   r = await chiama('POST', '/api/rientra', null, c); dico(r.stato === 200 && r.o?.partita === partita(11), 'e quella buona è rimasta al suo posto', r.t.slice(0, 120))
+  await mondo(nome, parola)
   console.log(`\n${fallite ? 'QUALCOSA NON VA' : 'TUTTO A POSTO'}: ${passate} controlli passati, ${fallite} falliti`)
   process.exit(fallite ? 1 : 0)
 })().catch(e => { console.log(' NO   il server non risponde: ' + e.message); process.exit(1) })

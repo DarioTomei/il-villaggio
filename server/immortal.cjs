@@ -18,7 +18,7 @@
  */
 const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib')
 
-const PROTOCOLLO = 1
+const PROTOCOLLO = 1, MONDO = 1 // MONDO: c'e' anche il mondo in comune (/api/mondo), dove i giocatori si vedono in diretta
 const MASSIMO_CORPO = 2 * 1024 * 1024, TENTATIVI = 8, ATTESA = 60, GETTONI = 5, PRESENTE = 45000, OGNI_COPIA = 10 * 60000, OGNI_CONTROLLO = 10 * 60000
 
 const impronta = t => crypto.createHash('sha256').update(t).digest('hex')
@@ -128,7 +128,7 @@ function crea(opzioni = {}) {
 
   async function api(req, res, via) {
     if (req.method === 'OPTIONS') { res.writeHead(204, TESTATE); res.end(); return }
-    if (via === 'immortal' && req.method === 'GET') return json(res, 200, { immortal: PROTOCOLLO, nome: nomeServer, collegati: collegati().length, versione: gioco ? gioco.versione : null })
+    if (via === 'immortal' && req.method === 'GET') return json(res, 200, { immortal: PROTOCOLLO, mondo: MONDO, nome: nomeServer, collegati: collegati().length, versione: gioco ? gioco.versione : null })
     // per il pannello di controllo: i nomi di chi sta giocando li puo' chiedere solo il computer del server
     if (via === 'collegati' && req.method === 'GET') return /^(::1|127\.|::ffff:127\.)/.test(ip(req)) ? json(res, 200, { ok: true, giocatori: collegati(), iscritti: giocatori.size }) : json(res, 403, { ok: false, errore: 'solo-dal-server' })
     if (via === 'entra' && req.method === 'POST') {
@@ -142,13 +142,13 @@ function crea(opzioni = {}) {
         const q = sbagli.get(ip(req) + '|' + k) || { n: 0, fino: 0 }; q.n++; if (q.n >= TENTATIVI) { q.n = 0; q.fino = ora() + ATTESA * 1000; registro(`Troppe parole segrete sbagliate per ${g.nome}: un minuto di attesa`) } sbagli.set(ip(req) + '|' + k, q)
         return json(res, 403, { ok: false, errore: 'parola' })
       }
-      sbagli.delete(ip(req) + '|' + k); const gettone = nuovoGettone(k); visto(k); scrivi(k); if (!nuovo) registro(`${g.nome} è entrato`)
-      return json(res, 200, { ok: true, nuovo, nome: g.nome, gettone, partita: g.partita, salvata: g.salvata })
+      sbagli.delete(ip(req) + '|' + k); const gettone = nuovoGettone(k); soloAttivo(k); visto(k); scrivi(k); if (!nuovo) registro(`${g.nome} è entrato`)
+      return json(res, 200, { ok: true, nuovo, nome: g.nome, gettone, partita: g.partita, salvata: g.salvata, mondo: MONDO })
     }
     if (via === 'rientra' && req.method === 'POST') {
       const c = chi(req); if (!c) return json(res, 401, { ok: false, errore: 'gettone' })
-      c.g.attivo = c.i; ordine.delete(c.i); visto(c.k); scrivi(c.k); registro(`${c.g.nome} è rientrato`)
-      return json(res, 200, { ok: true, nuovo: false, nome: c.g.nome, partita: c.g.partita, salvata: c.g.salvata })
+      c.g.attivo = c.i; ordine.delete(c.i); soloAttivo(c.k); visto(c.k); scrivi(c.k); registro(`${c.g.nome} è rientrato`)
+      return json(res, 200, { ok: true, nuovo: false, nome: c.g.nome, partita: c.g.partita, salvata: c.g.salvata, mondo: MONDO })
     }
     if (via === 'partita' && req.method === 'PUT') {
       const c = chi(req); if (!c) return json(res, 401, { ok: false, errore: 'gettone' })
@@ -164,13 +164,126 @@ function crea(opzioni = {}) {
     if (via === 'presente' && req.method === 'POST') { const c = chi(req); if (!c) return json(res, 401, { ok: false, errore: 'gettone' }); visto(c.k); return json(res, 200, { ok: true, altrove: c.g.attivo !== c.i }) }
     if (via === 'esci' && req.method === 'POST') {
       const c = chi(req); if (!c) return json(res, 200, { ok: true })
-      c.g.gettoni = c.g.gettoni.filter(t => t.i !== c.i); gettoni.delete(c.i); ordine.delete(c.i); if (c.g.attivo === c.i) c.g.attivo = null; presenti.delete(c.k); scrivi(c.k); registro(`${c.g.nome} è uscito`)
+      c.g.gettoni = c.g.gettoni.filter(t => t.i !== c.i); gettoni.delete(c.i); ordine.delete(c.i); if (c.g.attivo === c.i) c.g.attivo = null; presenti.delete(c.k); for (const a of [...fili]) if (a.i === c.i) chiudiFilo(a, 1000); scrivi(c.k); registro(`${c.g.nome} è uscito`)
       return json(res, 200, { ok: true })
     }
     return json(res, 404, { ok: false, errore: 'sconosciuto' })
   }
+  // ---------- il mondo in comune: chi e' nello stesso posto si vede e gioca insieme, in diretta ----------
+  // Un filo (WebSocket) per giocatore. Il server non conosce le regole del gioco: mette insieme chi e' nella stessa «stanza»
+  // (un luogo del gioco) e passa i messaggi dall'uno agli altri. Il primo entrato in una stanza ne e' il «capo»: e' il suo gioco a muovere i mostri.
+  const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11', MASSIMO_MESSAGGIO = 64 * 1024, MESSAGGI_AL_SECONDO = 150, CODA_PIENA = 4 << 20
+  const fili = new Set(), stanze = new Map(), seme = crypto.randomBytes(4).readUInt32LE(0), agganciati = new WeakSet(); let prossimoFilo = 1
+  function trama(dati, codice = 1) {
+    const p = Buffer.isBuffer(dati) ? dati : Buffer.from(dati, 'utf8'), n = p.length; let t
+    if (n < 126) t = Buffer.from([0x80 | codice, n]); else if (n < 65536) t = Buffer.from([0x80 | codice, 126, n >> 8, n & 255]); else { t = Buffer.alloc(10); t[0] = 0x80 | codice; t[1] = 127; t.writeUInt32BE(n, 6) }
+    return Buffer.concat([t, p])
+  }
+  const scriviFilo = (f, t) => { if (!f.aperto) return; if (f.socket.writableLength > CODA_PIENA) return chiudiFilo(f, 1013); f.socket.write(t) }
+  const manda = (f, o) => scriviFilo(f, trama(JSON.stringify(o)))
+  const aTutti = (s, o, tranne) => { const t = trama(typeof o === 'string' ? o : JSON.stringify(o)); for (const a of s.fili) if (a !== tranne) scriviFilo(a, t) }
+  function chiudiFilo(f, codice = 1000) {
+    if (!f.aperto) return; f.aperto = false
+    try { const c = Buffer.alloc(2); c.writeUInt16BE(codice); f.socket.write(trama(c, 8)); f.socket.end() } catch { /* gia' chiuso */ }
+    setTimeout(() => f.socket.destroy(), 2000).unref?.(); finito(f)
+  }
+  function finito(f) { if (!fili.delete(f)) return; f.aperto = false; clearTimeout(f.attesa); lascia(f) }
+  function lascia(f) {
+    const s = f.stanza && stanze.get(f.stanza); f.stanza = null; f.p = null; if (!s) return
+    s.fili.delete(f); if (!s.fili.size) { stanze.delete(s.k); return }
+    aTutti(s, { t: 'via', id: f.id })
+    if (s.capo === f) { s.capo = s.fili.values().next().value; aTutti(s, { t: 'capo', id: s.capo.id }) }
+  }
+  /** Quando un giocatore entra da un altro telefono, il filo di quello di prima si chiude. */
+  function soloAttivo(k) { const g = giocatori.get(k); for (const a of [...fili]) if (a.k === k && a.i !== g.attivo) { manda(a, { t: 'no', perche: 'altrove' }); chiudiFilo(a, 4002) } }
+  const scheda = io => { if (!io || typeof io !== 'object' || Array.isArray(io)) return null; try { return JSON.stringify(io).length <= 4096 ? io : null } catch { return null } }
+  function ricevi(f, o) {
+    if (!f.k) {
+      // la prima cosa da dire e' chi si e': lo stesso gettone con cui si salva la partita
+      const i = o.t === 'ciao' && typeof o.g === 'string' ? impronta(o.g) : '', k = gettoni.get(i), g = k && giocatori.get(k)
+      if (!g) { manda(f, { t: 'no', perche: 'gettone' }); return chiudiFilo(f, 4001) }
+      if (g.attivo !== i) { manda(f, { t: 'no', perche: 'altrove' }); return chiudiFilo(f, 4002) }
+      for (const a of [...fili]) if (a.k === k && a !== f) { manda(a, { t: 'no', perche: 'altrove' }); chiudiFilo(a, 4002) }
+      f.k = k; f.i = i; f.nome = g.nome; clearTimeout(f.attesa); visto(k)
+      return manda(f, { t: 'ciao', id: f.id, seme, nome: g.nome })
+    }
+    const s = f.stanza ? stanze.get(f.stanza) : null
+    if (o.t === 'p') { // dove sono e che cosa sto facendo: molte volte al secondo, va a chi e' nella stessa stanza
+      if (!s || !Array.isArray(o.p) || o.p.length > 16 || !o.p.every(Number.isFinite)) return
+      f.p = o.p; return aTutti(s, `{"t":"p","id":${f.id},"p":${JSON.stringify(o.p)}}`, f)
+    }
+    if (o.t === 'e') { // un fatto del gioco (un colpo, i mostri del capo...): a tutti nella stanza, oppure a uno solo
+      if (!s || o.e === undefined) return
+      const t = trama(`{"t":"e","id":${f.id},"e":${JSON.stringify(o.e)}}`)
+      if (Number.isInteger(o.a)) { for (const a of s.fili) if (a.id === o.a) scriviFilo(a, t) } else for (const a of s.fili) if (a !== f) scriviFilo(a, t)
+      return
+    }
+    if (o.t === 'stanza') {
+      if (o.io !== undefined) f.io = scheda(o.io)
+      const k = typeof o.k === 'string' && o.k.length > 0 && o.k.length <= 48 ? o.k : null
+      if (k !== f.stanza || !k) lascia(f)
+      if (!k) return manda(f, { t: 'stanza', k: null, capo: 0, chi: [] })
+      let n = stanze.get(k); if (!n) stanze.set(k, n = { k, fili: new Set(), capo: f })
+      if (!n.fili.has(f)) { aTutti(n, { t: 'arriva', id: f.id, nome: f.nome, io: f.io }); n.fili.add(f); f.stanza = k }
+      return manda(f, { t: 'stanza', k, capo: n.capo.id, chi: [...n.fili].filter(a => a !== f).map(a => ({ id: a.id, nome: a.nome, io: a.io, p: a.p })) })
+    }
+    if (o.t === 'io') { f.io = scheda(o.io); if (s) aTutti(s, { t: 'io', id: f.id, io: f.io }, f); return }
+    if (o.t === 'chi') return manda(f, { t: 'chi', chi: [...fili].filter(a => a.k).map(a => ({ id: a.id, nome: a.nome, livello: giocatori.get(a.k)?.livello ?? null, k: a.stanza, p: a.p ? [a.p[0], a.p[1]] : null })) })
+    if (o.t === 'dico') { // due parole a tutti quelli collegati, non piu' di una volta al secondo
+      const testo = typeof o.testo === 'string' ? o.testo.replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, 140) : ''
+      if (!testo || ora() - f.dettoIl < 1000) return; f.dettoIl = ora()
+      const t = trama(JSON.stringify({ t: 'dico', id: f.id, nome: f.nome, testo })); for (const a of fili) if (a.k) scriviFilo(a, t)
+    }
+  }
+  function leggiFilo(f, d) {
+    f.resto = f.resto.length ? Buffer.concat([f.resto, d]) : d
+    while (f.aperto) {
+      const b = f.resto; if (b.length < 2) return
+      const fine = b[0] & 0x80, codice = b[0] & 15; let n = b[1] & 127, da = 2
+      if (n === 126) { if (b.length < 4) return; n = b.readUInt16BE(2); da = 4 } else if (n === 127) { if (b.length < 10) return; n = b.readUInt32BE(2) ? Infinity : b.readUInt32BE(6); da = 10 }
+      if (n > MASSIMO_MESSAGGIO) return chiudiFilo(f, 1009)
+      if (!(b[1] & 0x80)) return chiudiFilo(f, 1002) // i messaggi del browser sono sempre mascherati
+      if (b.length < da + 4 + n) return
+      const p = Buffer.allocUnsafe(n); for (let i = 0; i < n; i++) p[i] = b[da + 4 + i] ^ b[da + (i & 3)]
+      f.resto = b.subarray(da + 4 + n); f.vivo = ora()
+      if (codice === 8) return chiudiFilo(f, 1000)
+      if (codice === 9) { scriviFilo(f, trama(p, 10)); continue }
+      if (codice === 10) continue
+      if (codice === 1) f.pezzi = [p]; else if (codice === 0 && f.pezzi) f.pezzi.push(p); else return chiudiFilo(f, 1003)
+      if (!fine) { if (f.pezzi.reduce((t, x) => t + x.length, 0) > MASSIMO_MESSAGGIO) return chiudiFilo(f, 1009); continue }
+      const testo = (f.pezzi.length === 1 ? f.pezzi[0] : Buffer.concat(f.pezzi)).toString('utf8'); f.pezzi = null
+      const sec = Math.floor(ora() / 1000); if (sec !== f.secondo) { f.secondo = sec; f.conta = 0 } if (++f.conta > MESSAGGI_AL_SECONDO) return chiudiFilo(f, 1008)
+      let o = null; try { o = JSON.parse(testo) } catch { /* sotto */ }
+      if (!o || typeof o !== 'object') return chiudiFilo(f, 1007)
+      try { ricevi(f, o) } catch (e) { registro(`Errore nel mondo: ${e.message}`) }
+    }
+  }
+  /** Prende in carico una richiesta di collegamento in diretta (evento «upgrade» del server). Restituisce true se era per Immortal. */
+  function aggancia(req, socket, head) {
+    let via = ''; try { via = new URL(req.url, 'http://x').pathname } catch { /* non e' per noi */ }
+    if (via !== '/api/mondo') return false
+    const chiave = req.headers['sec-websocket-key']
+    if (String(req.headers.upgrade).toLowerCase() !== 'websocket' || typeof chiave !== 'string') { socket.destroy(); return true }
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${crypto.createHash('sha1').update(chiave + GUID).digest('base64')}\r\n\r\n`)
+    socket.setNoDelay(true); socket.setTimeout(0)
+    const f = { id: prossimoFilo++, socket, aperto: true, k: null, i: null, nome: '', stanza: null, io: null, p: null, resto: Buffer.alloc(0), pezzi: null, conta: 0, secondo: 0, vivo: ora(), dettoIl: 0, attesa: null }
+    fili.add(f); f.attesa = setTimeout(() => { if (!f.k) chiudiFilo(f, 4000) }, 10000)
+    socket.on('data', d => leggiFilo(f, d)); socket.on('close', () => finito(f)); socket.on('error', () => socket.destroy())
+    if (head && head.length) leggiFilo(f, head)
+    return true
+  }
+  /** Collega il mondo in comune a un server http. Chi usa «gestisci» non deve fare niente: succede da solo alla prima richiesta. */
+  function collega(server) {
+    if (!server || typeof server.on !== 'function' || agganciati.has(server)) return
+    agganciati.add(server); server.on('upgrade', (req, socket, head) => { if (!aggancia(req, socket, head) && server.listenerCount('upgrade') === 1) socket.destroy() })
+  }
+  // ogni tanto un colpetto su ogni filo: chi non risponde da piu' di un minuto se n'e' andato senza salutare
+  const battito = setInterval(() => { for (const f of [...fili]) { if (ora() - f.vivo > 70000) { f.socket.destroy(); finito(f) } else { scriviFilo(f, trama('', 9)); if (f.k) visto(f.k) } } }, 25000); battito.unref?.()
+  const nelMondo = () => [...fili].filter(a => a.k).map(a => ({ nome: a.nome, livello: giocatori.get(a.k)?.livello ?? null, stanza: a.stanza }))
+
   /** Risponde alle richieste che riguardano Immortal. Restituisce true se ha risposto lei, false se la richiesta non e' sua. */
   async function gestisci(req, res) {
+    collega(req.socket && req.socket.server)
     let via; try { via = decodeURIComponent(new URL(req.url, 'http://x').pathname) } catch { return false }
     if (via.startsWith('/api/')) {
       try { await api(req, res, via.slice(5)) } catch (e) { if (!res.headersSent) json(res, e.stato || 500, { ok: false, errore: e.stato === 413 ? 'grande' : e.stato === 400 ? 'richiesta' : 'server' }); if (!e.stato) registro(`Errore: ${e.message}`) }
@@ -179,7 +292,7 @@ function crea(opzioni = {}) {
     if ((req.method === 'GET' || req.method === 'HEAD') && (via === '/' || via === '/index.html' || via === '/versione.txt')) { consegnaGioco(req, res, via === '/versione.txt'); return true }
     return false
   }
-  return { gestisci, collegati, pronto, aggiornaGioco, chiudi() { if (giro) clearInterval(giro) }, get versione() { return gioco ? gioco.versione : null }, nome: nomeServer }
+  return { gestisci, collega, aggancia, collegati, nelMondo, pronto, aggiornaGioco, chiudi() { if (giro) clearInterval(giro); clearInterval(battito); for (const f of [...fili]) chiudiFilo(f, 1001) }, get versione() { return gioco ? gioco.versione : null }, nome: nomeServer }
 }
 crea.pulisciNome = pulisciNome; crea.PROTOCOLLO = PROTOCOLLO
 module.exports = crea
@@ -188,6 +301,7 @@ if (require.main === module) {
   const porta = Number(process.argv[2] || process.env.PORT || 3000), scritto = t => console.log(`[${new Date().toLocaleTimeString('it-IT')}] ${t}`)
   const immortal = crea({ cartella: process.env.IMMORTAL_DATI || path.join(__dirname, 'dati-immortal'), nome: process.env.IMMORTAL_NOME, gioco: process.env.IMMORTAL_GIOCO, registro: scritto })
   const server = http.createServer(async (req, res) => { if (await immortal.gestisci(req, res)) return; res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Qui non c\'è niente') })
+  immortal.collega(server)
   server.on('error', e => {
     if (e.code === 'EADDRINUSE') console.log(`\nLa porta ${porta} è già occupata: c'è un altro server acceso su questo computer.\nFermalo e riprova, oppure scegli un'altra porta:  node immortal.cjs 3005\n`); else console.log('\nIl server non parte: ' + e.message + '\n')
     process.exit(1)
