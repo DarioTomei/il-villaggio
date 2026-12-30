@@ -18,7 +18,7 @@
  */
 const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib')
 
-const PROTOCOLLO = 1, MONDO = 1 // MONDO: c'e' anche il mondo in comune (/api/mondo), dove i giocatori si vedono in diretta
+const PROTOCOLLO = 1, MONDO = 2 // MONDO: c'e' anche il mondo in comune (/api/mondo), dove i giocatori si vedono in diretta; dal 2 i mostri passano di mano quando chi li muove mette il gioco in pausa
 const MASSIMO_CORPO = 2 * 1024 * 1024, TENTATIVI = 8, ATTESA = 60, GETTONI = 5, PRESENTE = 45000, OGNI_COPIA = 10 * 60000, OGNI_CONTROLLO = 10 * 60000
 
 const impronta = t => crypto.createHash('sha256').update(t).digest('hex')
@@ -192,7 +192,14 @@ function crea(opzioni = {}) {
     const s = f.stanza && stanze.get(f.stanza); f.stanza = null; f.p = null; if (!s) return
     s.fili.delete(f); if (!s.fili.size) { stanze.delete(s.k); return }
     aTutti(s, { t: 'via', id: f.id })
-    if (s.capo === f) { s.capo = s.fili.values().next().value; aTutti(s, { t: 'capo', id: s.capo.id }) }
+    if (s.capo === f) { s.capo = null; scegliCapo(s) }
+  }
+  /** Il capo muove i mostri per tutti: dev'essere uno che sta giocando davvero, non uno che ha messo il gioco in secondo piano. */
+  function scegliCapo(s) {
+    if (s.capo && s.fili.has(s.capo) && !s.capo.assente) return
+    let n = null; for (const a of s.fili) if (!a.assente) { n = a; break }
+    n = n || (s.capo && s.fili.has(s.capo) ? s.capo : s.fili.values().next().value)
+    if (n && n !== s.capo) { s.capo = n; aTutti(s, { t: 'capo', id: n.id }) }
   }
   /** Quando un giocatore entra da un altro telefono, il filo di quello di prima si chiude. */
   function soloAttivo(k) { const g = giocatori.get(k); for (const a of [...fili]) if (a.k === k && a.i !== g.attivo) { manda(a, { t: 'no', perche: 'altrove' }); chiudiFilo(a, 4002) } }
@@ -205,7 +212,7 @@ function crea(opzioni = {}) {
       if (g.attivo !== i) { manda(f, { t: 'no', perche: 'altrove' }); return chiudiFilo(f, 4002) }
       for (const a of [...fili]) if (a.k === k && a !== f) { manda(a, { t: 'no', perche: 'altrove' }); chiudiFilo(a, 4002) }
       f.k = k; f.i = i; f.nome = g.nome; clearTimeout(f.attesa); visto(k)
-      return manda(f, { t: 'ciao', id: f.id, seme, nome: g.nome })
+      return manda(f, { t: 'ciao', id: f.id, seme, nome: g.nome, mondo: MONDO })
     }
     const s = f.stanza ? stanze.get(f.stanza) : null
     if (o.t === 'p') { // dove sono e che cosa sto facendo: molte volte al secondo, va a chi e' nella stessa stanza
@@ -224,9 +231,10 @@ function crea(opzioni = {}) {
       if (k !== f.stanza || !k) lascia(f)
       if (!k) return manda(f, { t: 'stanza', k: null, capo: 0, chi: [] })
       let n = stanze.get(k); if (!n) stanze.set(k, n = { k, fili: new Set(), capo: f })
-      if (!n.fili.has(f)) { aTutti(n, { t: 'arriva', id: f.id, nome: f.nome, io: f.io }); n.fili.add(f); f.stanza = k }
+      if (!n.fili.has(f)) { aTutti(n, { t: 'arriva', id: f.id, nome: f.nome, io: f.io }); n.fili.add(f); f.stanza = k; scegliCapo(n) }
       return manda(f, { t: 'stanza', k, capo: n.capo.id, chi: [...n.fili].filter(a => a !== f).map(a => ({ id: a.id, nome: a.nome, io: a.io, p: a.p })) })
     }
+    if (o.t === 'assente') { f.assente = !!o.si; if (s) scegliCapo(s); return } // il gioco e' in secondo piano (o e' tornato): i mostri li muove chi sta giocando
     if (o.t === 'io') { f.io = scheda(o.io); if (s) aTutti(s, { t: 'io', id: f.id, io: f.io }, f); return }
     if (o.t === 'chi') return manda(f, { t: 'chi', chi: [...fili].filter(a => a.k).map(a => ({ id: a.id, nome: a.nome, livello: giocatori.get(a.k)?.livello ?? null, k: a.stanza, p: a.p ? [a.p[0], a.p[1]] : null })) })
     if (o.t === 'dico') { // due parole a tutti quelli collegati, non piu' di una volta al secondo

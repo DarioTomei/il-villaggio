@@ -25,7 +25,7 @@ async function mondo(nome, parola) {
   const fili = []
   try {
     const uno = nome + 'a', due = nome + 'b', A = await entra(uno), B = await entra(due), stanza = 'mondo|libera|0|0'
-    const a = await filo(A); fili.push(a); const ca = await a.aspetta('ciao'); dico(ca.id > 0 && Number.isInteger(ca.seme) && ca.nome === uno, 'un giocatore apre il filo e il server lo riconosce', JSON.stringify(ca))
+    const a = await filo(A); fili.push(a); const ca = await a.aspetta('ciao'); dico(ca.id > 0 && Number.isInteger(ca.seme) && ca.nome === uno && (info.o.mondo < 2 || ca.mondo === info.o.mondo), 'un giocatore apre il filo e il server lo riconosce', JSON.stringify(ca))
     a.send(JSON.stringify({ t: 'stanza', k: stanza, io: { livello: 5 } })); const sa = await a.aspetta('stanza'); dico(sa.capo === ca.id && sa.chi.length === 0, 'entra in un posto vuoto', JSON.stringify(sa))
     a.send(JSON.stringify({ t: 'p', p: [100, 200, 3, 4, 0, 100] }))
     const b = await filo(B); fili.push(b); const cb = await b.aspetta('ciao'); b.send(JSON.stringify({ t: 'stanza', k: stanza, io: { livello: 9 } })); const sb = await b.aspetta('stanza')
@@ -39,6 +39,13 @@ async function mondo(nome, parola) {
     a.send(JSON.stringify({ t: 'dico', testo: '  ciao a tutti  ' })); const db = await b.aspetta('dico'); dico(db.testo === 'ciao a tutti' && db.nome === uno, 'due parole scritte arrivano a tutti', JSON.stringify(db))
     a.send(JSON.stringify({ t: 'stanza', k: 'miniera|libera|7|1' })); await a.aspetta('stanza'); const via = await b.aspetta('via'), capo = await b.aspetta('capo'); dico(via.id === ca.id && capo.id === cb.id, 'quando uno se ne va gli altri lo sanno, e i mostri passano a chi resta', JSON.stringify([via, capo]))
     a.send(JSON.stringify({ t: 'p', p: [1, 1, 0, 0, 0, 1] })); await new Promise(f => setTimeout(f, 150)); dico(!b.visti.some(m => m.t === 'p'), 'chi è in un altro posto non si vede')
+    // i mostri li muove un gioco solo (il «capo» del posto): se quel giocatore apre un menu, passano a chi sta giocando
+    a.send(JSON.stringify({ t: 'stanza', k: stanza })); const sa2 = await a.aspetta('stanza'); await b.aspetta('arriva'); dico(sa2.capo === cb.id, 'chi torna trova come capo chi era rimasto', JSON.stringify(sa2).slice(0, 120))
+    if (info.o.mondo >= 2) {
+      b.send(JSON.stringify({ t: 'assente', si: true })); const c1 = await a.aspetta('capo'), c2 = await b.aspetta('capo'); dico(c1.id === ca.id && c2.id === ca.id, 'chi mette il gioco in pausa passa i mostri a chi sta giocando', JSON.stringify([c1, c2]))
+      b.send(JSON.stringify({ t: 'assente', si: false })); a.send(JSON.stringify({ t: 'assente', si: true })); const c3 = await b.aspetta('capo'); dico(c3.id === cb.id, 'e li riprende quando l’altro si ferma a sua volta', JSON.stringify(c3))
+      a.send(JSON.stringify({ t: 'assente', si: false }))
+    } else console.log('  --  è il server di prima: funziona, ma se chi muove i mostri apre un menu i mostri si fermano per tutti. Per sistemarlo sostituisci immortal.cjs con quello nuovo')
     const chiuso = new Promise(f => { a.onclose = e => f(e.code) }); await entra(uno); const no = await a.aspetta('no'); dico(no.perche === 'altrove' && await chiuso === 4002, 'entrando da un altro telefono il filo di prima si chiude', JSON.stringify(no))
     const x = await filo('f'.repeat(48)); fili.push(x); dico((await x.aspetta('no')).perche === 'gettone', 'senza essere entrati nel server non si entra nel mondo')
   } catch (e) { dico(false, 'il mondo in comune funziona fino in fondo', e.message) }
